@@ -48,6 +48,7 @@ GROUPS = {
     "open": [("synthetic-original", f"instance_{x}") for x in "ABCDE"]
             + [("hardened-synthetic", "instance_E"), ("realistic", "Presheva"), ("realistic", "Ulqini")],
     "gara": [("gara", c) for c in ("Brasilia", "Chongqing", "Hanoi")],
+    "clipp": [("clipp", x) for x in "jkm"],
     "test": [("test", c) for c in ("Dortmund", "Gimhae", "Pretoria")],
 }
 
@@ -56,8 +57,8 @@ def load(dataset: str, name: str):
     """The instance; `synthetic-original` is A-E with the time limit they had before
     commit 6949c15 halved it (the published A-E solutions use that limit)."""
     from clipp.parser import parse_instance
-    folders = {"synthetic-original": "syntetic_generated",
-               "hardened-synthetic": "hardened_instances/synthetic"}
+    folders = {"synthetic-original": "syntetic_generated", "synthetic-halved": "syntetic_generated",
+               "hardened-synthetic": "hardened_instances/synthetic", "clipp": "clipp_instances"}
     if dataset in folders:
         instance = parse_instance(INPUT / folders[dataset] / f"{name}.txt")
         if dataset == "synthetic-original":   # the hardened copies kept the original limit
@@ -90,6 +91,8 @@ def run_one(dataset, name, algorithm) -> dict:
             solution = bidirectional_search.solve(instance)
         elif algorithm == "divide-conquer":  # not registered in main.py either
             solution = divide_conquer.solve(instance)
+        elif algorithm.startswith("dlns:"):   # dlns:5 = the fixed search path with variant=5
+            solution = dlns.solve(instance, variant=int(algorithm[5:]))
         else:
             solution = ALGORITHMS[algorithm](instance)
     except (ValueError, RuntimeError, TypeError) as exc:
@@ -111,10 +114,14 @@ def run_one(dataset, name, algorithm) -> dict:
         return row
     row.update(status="VALID", score=score.score, coverage=score.coverage,
                efficiency=score.efficiency, upper_bound=upper_bound(problem, Oracle(problem)))
-    if algorithm == "dlns":
+    if algorithm.startswith("dlns"):
         result = dlns.last_result
-        row.update(iterations=result.iterations, note=result.status, trace=result.trace)
-        suffix = "" if name.startswith("instance_") else "_instance"
+        row.update(iterations=result.iterations, note=result.status)
+        suffix = "" if name.startswith("instance_") or dataset == "clipp" else "_instance"
+        if algorithm == "dlns":
+            row["trace"] = result.trace
+        else:
+            suffix += "_variant" + algorithm[5:]
         write_solution(solution, OUTPUT / "dlns" / dataset / f"{name}{suffix}_solution.txt")
     return row
 

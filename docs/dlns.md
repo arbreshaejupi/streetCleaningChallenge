@@ -11,6 +11,11 @@ returned at once. Otherwise repeat a fixed number of times:
 2. **Recreate**: insert them again, together with nearby unserved streets, at the cheapest positions.
 3. **Accept** the new plan if it is not worse than the current one by more than a threshold.
 
+If `dp-simple` finds no valid plan, a first phase routes only the mandatory streets. Every street that
+stays out gains weight each iteration, and a plan is accepted when the weight of its missing streets
+falls, so streets that are hard to place push out easier ones (absence counters of the SISR method).
+Optional streets are added afterwards.
+
 The best plan that cleans every mandatory street is kept, polished with the DP solvers' local search
 and validated.
 
@@ -79,6 +84,8 @@ There is no loop without a fixed bound in `dlns.py`.
 | `nearby_unserved`, `other_unserved` | 12, 4 | unserved streets tried per iteration |
 | `adaptive`, `segment`, `reaction` | True, 100, 0.2 | operator scheduling |
 | `warm_start` | True | start from dp-simple |
+| `repair_iterations`, `repair_slack` | 20000, 0.3 | limit and accepted detour of the first phase |
+| `variant` | 0 | shifts all fixed cycles: another, equally repeatable, search path |
 | `max_junctions` | 8000 | above this the start plan is returned unchanged |
 | `polish_tasks`, `polish_moves` | 150, 1000 | limits of the final local search |
 
@@ -90,14 +97,27 @@ below, so their results are slightly favoured by this choice. The classroom inst
 
 All tables: [data/output/benchmark/summary.md](../data/output/benchmark/summary.md).
 
+Official CLIPP instances (`data/input/clipp_instances`), all solutions accepted by the official validator:
+
+| Instance | DLNS | Best of variants 0 to 7 | Best existing algorithm | Upper bound |
+|---|---:|---:|---:|---:|
+| j | 0.7992 | 0.8254 (variant 5) | none finds a valid plan | 0.9491 |
+| k | 0.8178 | 0.8260 (variant 6) | none finds a valid plan | 0.9388 |
+| m | 0.7535 | 0.7568 (variant 6) | 0.7282 (dp-memo-ls) | 0.9183 |
+
+The bound ignores the driving between streets, so the true optimum is lower. The first phase and
+`repair_slack` were developed on instances i, j and k.
+
 ## Limitations
 
 * No quality guarantee when the score is below the upper bound.
 * Networks above `max_junctions` get the `dp-simple` plan. That plan is optimal on every large
   instance here, but it would not be improved on a large and tight one.
 * On long routes (Ulqini, about 560 streets per vehicle) an iteration is much slower.
-* The search cannot prove infeasibility beyond two simple tests (unreachable streets, too little
-  fleet time); otherwise it reports that no plan was found.
+* Infeasibility is only proven by simple tests: unreachable streets, or too little fleet time for the
+  mandatory streets plus the least driving needed between them (every route is a closed walk, so
+  junctions where an odd number of these streets meet must be joined in pairs). Otherwise it reports
+  that no plan was found.
 
 ## Reproduce
 
@@ -105,6 +125,8 @@ All tables: [data/output/benchmark/summary.md](../data/output/benchmark/summary.
 python scripts/benchmark.py run --group classroom --algorithms dlns
 python scripts/benchmark.py run --group open --workers 8 --timeout 600
 python scripts/benchmark.py run --group gara --workers 6 --timeout 60
+python scripts/benchmark.py run --group clipp
+python scripts/benchmark.py run --group clipp --only j --algorithms dlns:5   # variant 5
 python scripts/benchmark.py report
 ```
 
