@@ -21,6 +21,7 @@ import math
 import time
 from array import array
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
 
 from .dp.assignment import route_from_tasks
 from .dp.bounds import upper_bound
@@ -38,7 +39,9 @@ EPS = 1e-12
 @dataclass(frozen=True)
 class Params:
     """All tunable settings. Values are relative, so they need no per-instance tuning."""
-    iterations: int = 20_000          # ruin-and-recreate iterations (the only stopping budget)
+    iterations: int = 20_000          # ruin-and-recreate iterations of the main search
+    repair_iterations: int = 20_000   # most iterations spent on finding a first valid plan
+    variant: int = 0                  # shifts all fixed cycles: another, equally fixed, search path
     warm_start: bool = True           # start from dp-simple; False = from empty routes
     adaptive: bool = True             # False = operators take equal turns
     # Largest accepted loss, in units of the mean street contribution; falls
@@ -49,6 +52,7 @@ class Params:
     time_price: float = 0.3
     mean_removed: int = 10            # average number of tasks removed by string removal
     max_string: int = 10              # longest string removed from one route
+    repair_slack: float = 0.3         # first phase: accepted detour, in mean street times
     memory: float = 0.3               # priority lost by the most often inserted street
     nearby_unserved: int = 12         # unserved streets near the ruin tried again
     other_unserved: int = 4           # further unserved streets tried again, in turn
@@ -59,8 +63,8 @@ class Params:
     polish_moves: int = 1000          # most improving moves per route in that local search
 
     def __post_init__(self) -> None:
-        if self.iterations < 0:
-            raise ValueError("iterations must not be negative")
+        if min(self.iterations, self.repair_iterations, self.variant) < 0:
+            raise ValueError("iterations, repair_iterations and variant must not be negative")
         if not 0 < self.end_threshold <= self.start_threshold:
             raise ValueError("need 0 < end_threshold <= start_threshold")
         if not 0 <= self.memory < 1:
@@ -83,18 +87,63 @@ class Result:
     weights: dict[str, float] = field(default_factory=dict)
 
 
+def _matching_bound(nodes: list[int], adjacency) -> float:
+    """Lower bound on the cost of joining `nodes` in pairs by paths (any feasible dual
+    solution y with y_u + y_v <= distance(u, v) is one, by weak LP duality)."""
+    if len(nodes) < 2:
+        return 0.0
+    wanted, distance = set(nodes), {}
+    for source in nodes:
+        found, heap = {source: 0}, [(0, source)]
+        while heap:
+            d, u = heappop(heap)
+            if d > found[u]:
+                continue
+            for v, t in adjacency[u]:
+                if d + t < found.get(v, INF):
+                    found[v] = d + t
+                    heappush(heap, (d + t, v))
+        distance[source] = [(v, found.get(v, INF)) for v in nodes if v != source]
+    y = {u: min(d for _, d in distance[u]) / 2 for u in nodes}
+    for _ in range(20):   # raise each value as far as its tightest pair allows
+        for u in nodes:
+            y[u] = max(y[u], min(d - y[v] for v, d in distance[u]))
+    return sum(y[u] for u in wanted)
+
+
 def infeasibility_proof(problem: Problem, unreachable: list[int]) -> str | None:
-    """A simple reason why no valid solution can exist, or None if none is found."""
+    """A reason why no valid solution can exist, or None if none is found.
+
+    The mandatory streets with requirement >= r must all be driven by the vehicles with
+    capacity >= r. Every route returns to its start, so in the union of these routes each
+    junction has an even degree: the junctions where an odd number of these streets meet
+    must be joined in pairs by extra driving. The bound lets every street be driven both
+    ways, which can only make it smaller.
+    """
     if unreachable:
         return f"mandatory streets unreachable within T: {unreachable[:10]}"
-    for need in sorted({problem.requirement[j] for j in range(problem.num_streets)
-                        if problem.category[j] == "M"}):
-        work = sum(problem.time[j] for j in range(problem.num_streets)
-                   if problem.category[j] == "M" and problem.requirement[j] >= need)
+    mandatory = [j for j in range(problem.num_streets) if problem.category[j] == "M"]
+    adjacency = None
+    for need in sorted({problem.requirement[j] for j in mandatory}):
+        streets = [j for j in mandatory if problem.requirement[j] >= need]
+        work = sum(problem.time[j] for j in streets)
         fleet = problem.time_limit * sum(q >= need for q in problem.capacities)
-        if work > fleet:
-            return (f"proven infeasible: mandatory streets with requirement >= {need} need "
-                    f"{work} s of driving, the vehicles able to clean them have {fleet} s")
+        extra = 0.0
+        if work <= fleet and problem.num_junctions <= DENSE_LIMIT:
+            if adjacency is None:
+                adjacency = [[] for _ in range(problem.num_junctions)]
+                for j in range(problem.num_streets):
+                    adjacency[problem.a[j]].append((problem.b[j], problem.time[j]))
+                    adjacency[problem.b[j]].append((problem.a[j], problem.time[j]))
+            degree = [0] * problem.num_junctions
+            for j in streets:
+                degree[problem.a[j]] += 1
+                degree[problem.b[j]] += 1
+            extra = _matching_bound([u for u, d in enumerate(degree) if d % 2], adjacency)
+        if work + extra > fleet:
+            return (f"proven infeasible: mandatory streets with requirement >= {need} need at least "
+                    f"{math.ceil(work + extra)} s ({work} s on the streets, {math.ceil(extra)} s "
+                    f"between them), the vehicles able to clean them have {fleet} s")
     return None
 
 
@@ -105,11 +154,12 @@ class _Plan:
     rows[k] = distances from the junction before it, starts[k] = junction after
     it, legs[k] = travel time between them.
     """
-    __slots__ = ("vehicle", "seq", "rows", "starts", "legs", "time")
+    __slots__ = ("vehicle", "seq", "rows", "starts", "legs", "time", "prices")
 
     def __init__(self, vehicle, seq, rows, starts, legs, total) -> None:
         self.vehicle, self.seq, self.rows = vehicle, seq, rows
         self.starts, self.legs, self.time = starts, legs, total
+        self.prices: dict[int, tuple | None] = {}   # street -> best_position, until it changes
 
     def copy(self) -> "_Plan":
         return _Plan(self.vehicle, self.seq[:], self.rows[:], self.starts[:],
@@ -141,24 +191,35 @@ class _Search:
                 column[j] = d if d is not None and (j in self.mandatory or d > 0) else None
             by_capacity[q] = column
         self.delta = [by_capacity[q] for q in problem.capacities]
-        best = {j: problem.best_delta(j) for j in streets}
-        positive = [d for d in best.values() if d > 0]
-        self.mean_value = sum(positive) / len(positive) if positive else 1.0
-        busy = sum(problem.time[j] for j in streets if best[j] > 0)
-        self.price = params.time_price * (sum(positive) / busy if busy else 1.0)
+        # Scale of the objective: contribution of the useful streets or, when no street can
+        # add to the score (alpha = 0), the loss from cleaning with a larger vehicle.
+        worth = {j: max(0.0, problem.best_delta(j)) for j in streets}
+        if not any(worth.values()):
+            worth = {j: max(abs(c[j]) for c in by_capacity.values() if c[j] is not None)
+                     for j in streets}
+        useful = [j for j in streets if worth[j] > 0]
+        total = sum(worth[j] for j in useful)
+        self.mean_value = total / len(useful) if useful else 1.0
+        self.price = params.time_price * (total / sum(problem.time[j] for j in useful)
+                                          if useful else 1.0)
         # more than everything else in the objective together
-        self.penalty = 2.0 * sum(abs(d) for d in best.values()) + self.mean_value
+        self.penalty = (self.mean_value + self.price * self.T * len(problem.capacities)
+                        + 2.0 * sum(max(abs(c[j]) for c in by_capacity.values() if c[j] is not None)
+                                    for j in streets))
         self.plans: list[_Plan] = []
         self.where: dict[int, int] = {}   # served street -> vehicle
         self.missing = set(streets)       # unserved streets
+        self.weight: dict[int, int] | None = None   # set while a first valid plan is sought
         self.stride = max(1, round(0.618 * len(streets)))
-        while math.gcd(self.stride, len(streets)) > 1:
-            self.stride += 1
+        for step in range(params.variant + 1):   # the variant-th next stride without a common factor
+            self.stride += step > 0
+            while math.gcd(self.stride, len(streets)) > 1:
+                self.stride += 1
 
     # -- fixed cycles instead of random numbers -------------------------------
     def turn(self, name: str, low: int, high: int) -> int:
         """Next value of a cycle; repeated calls walk through low..high."""
-        count = self.turns.get(name, 0)
+        count = self.turns.get(name, self.params.variant)
         self.turns[name] = count + 1
         return low + count % (high - low + 1)
 
@@ -166,7 +227,7 @@ class _Search:
         """Visits every street once per sweep. The stride is coprime with the number
         of streets and spreads consecutive visits over the whole list."""
         n = len(self.streets)
-        count = self.turns.get(name, 0)
+        count = self.turns.get(name, self.params.variant)
         self.turns[name] = count + 1
         return self.streets[count * self.stride % n]
 
@@ -205,6 +266,8 @@ class _Search:
 
     def best_position(self, plan: _Plan, j: int):
         """Cheapest feasible (added time, position, task, start, end) in one route."""
+        if j in plan.prices:
+            return plan.prices[j]
         t = self.time[j]
         room = self.T - plan.time - t
         best = None
@@ -215,6 +278,7 @@ class _Search:
             low = min(extra)
             if low <= room and (best is None or low + t < best[0]):
                 best = (low + t, extra.index(low), o, s, e)
+        plan.prices[j] = best
         return best
 
     def insert(self, plan: _Plan, move) -> None:
@@ -225,6 +289,7 @@ class _Search:
         plan.rows.insert(k + 1, back)
         plan.starts.insert(k, s)
         plan.time += added
+        plan.prices = {}
 
     def near(self, j: int) -> list[int]:
         """The streets closest to street j (including j), nearest first."""
@@ -313,10 +378,13 @@ class _Search:
         self.insert(plans[v], move)
 
     def recreate_ordered(self, plans, opened, pool):
-        """One pass in one of four orders, which take turns."""
+        """One pass in one of several orders, which take turns."""
         time_of, price = self.time, self.price
         kind = self.turn("order", 0, 3)
-        if kind == 0:     # least often inserted first
+        if self.weight is not None and kind < 2:   # first phase: hardest to place first
+            key = {j: (-self.weight[j] if kind == 0 else -self.p.requirement[j], -time_of[j])
+                   for j in pool}
+        elif kind == 0:   # least often inserted first
             key = {j: self.inserted[j] for j in pool}
         elif kind == 1:   # best contribution per second first
             key = {j: -self.p.best_delta(j) / max(1, time_of[j]) for j in pool}
@@ -396,7 +464,7 @@ class _Search:
         return sum(sum(self.delta[v][o >> 1] for o in plans[v].seq)
                    - self.price * plans[v].time for v in vehicles)
 
-    def neighbour(self, ruin, recreate):
+    def neighbour(self, ruin, recreate, mandatory_only=False):
         """Apply one ruin and one recreate operator without touching the current state.
 
         Returns (new plans, changed vehicles, removed streets, placed (street, vehicle)).
@@ -410,17 +478,48 @@ class _Search:
             opened.add(v)
         pool = set(gone)
         pool.update(self.missing & self.mandatory)
-        nearby = [j for j in self.near(seed) if j in self.missing]
-        pool.update(nearby[:self.params.nearby_unserved])
-        for _ in range(self.params.other_unserved):
-            j = self.next_street("unserved")
-            if j in self.missing:
-                pool.add(j)
+        if not mandatory_only:
+            nearby = [j for j in self.near(seed) if j in self.missing]
+            pool.update(nearby[:self.params.nearby_unserved])
+            for _ in range(self.params.other_unserved):
+                j = self.next_street("unserved")
+                if j in self.missing:
+                    pool.add(j)
         placed = recreate(plans, opened, pool)
         for j, _ in placed:
             self.inserted[j] += 1
             self.most_inserted = max(self.most_inserted, self.inserted[j])
         return plans, opened, gone, placed
+
+    def repair(self, limit: int) -> int:
+        """First phase: serve every mandatory street, ignoring the optional ones.
+
+        Each unserved street gains weight for every iteration it stays out, and a plan is
+        accepted if the weight of its unserved streets is smaller, or equal without
+        taking much longer. Streets that are hard to place thereby push out easier ones
+        (absence counters of Christiaens & Vanden Berghe, 2020). Returns the iterations used.
+        """
+        weight = dict.fromkeys(sorted(self.mandatory), 1)
+        lacking = self.missing & self.mandatory
+        self.weight, normal, self.price = weight, self.price, 10 * self.price
+        slower = self.params.repair_slack * sum(self.time[j] for j in weight) / max(1, len(weight))
+        ruins = [self.ruin_strings, self.ruin_cluster, self.ruin_segment]
+        recreates = [self.recreate_ordered, self.recreate_regret]
+        count = 0
+        while lacking and count < limit:
+            plans, changed, gone, placed = self.neighbour(
+                ruins[count % 3], recreates[count // 3 % 2], mandatory_only=True)
+            count += 1
+            left = (lacking | gone) - {j for j, _ in placed}
+            before, after = sum(weight[j] for j in lacking), sum(weight[j] for j in left)
+            extra = sum(plans[v].time - self.plans[v].time for v in changed)
+            if after < before or after == before and extra <= slower:
+                self.accept(plans, gone, placed)
+                lacking = left
+            for j in lacking:
+                weight[j] += 1
+        self.price, self.weight = normal, None
+        return count
 
     def accept(self, plans, gone, placed) -> None:
         self.plans = plans
@@ -499,6 +598,7 @@ def solve_dlns(problem: Problem, params: Params = Params()) -> Result:
     # keep only tasks the search itself would allow in that vehicle
     search.load([[o for o in s if search.delta[v].get(o >> 1) is not None]
                  for v, s in enumerate(seqs)])
+    repairs = search.repair(params.repair_iterations)
     search.accept(search.plans, set(), search.recreate_ordered(search.plans, set(), set(search.missing)))
 
     ruins = [search.ruin_strings, search.ruin_cluster, search.ruin_worst, search.ruin_segment]

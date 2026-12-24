@@ -86,6 +86,26 @@ class DlnsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 dlns.solve(instance, iterations=1)
 
+    def test_driving_between_streets_is_part_of_the_proof(self):
+        """The streets alone fit into the fleet time, but not with the unavoidable detours."""
+        instance = parse_instance(DATA / "syntetic_generated/instance_C.txt")
+        with self.assertRaisesRegex(ValueError, "proven infeasible: .* between them"):
+            dlns.solve(instance, iterations=1)
+
+    def test_finds_a_valid_plan_when_the_start_solver_fails(self):
+        instance = parse_instance(DATA / "clipp_instances/j.txt")
+        with self.assertRaises(ValueError):
+            solve_simple(problem_from_instance(instance))
+        for variant in (0, 1):
+            solution = dlns.solve(instance, iterations=100, variant=variant)
+            self.assertEqual(validate_solution(instance, solution), [])
+
+    def test_mandatory_streets_are_kept_when_only_waste_counts(self):
+        """With alpha = 0 no street adds to the score; they must be cleaned anyway."""
+        instance = replace(parse_instance(DATA / "clipp_instances/j.txt"), water_waste_penalty=0.0)
+        solution = dlns.solve(instance, iterations=100)
+        self.assertEqual(validate_solution(instance, solution), [])
+
     def test_street_too_heavy_for_the_fleet(self):
         instance = Instance(2, 1, 100, 1, 0, 1.0, [Street(0, 0, 1, 2, 5, 100, "M", 30)], ["S"])
         with self.assertRaisesRegex(ValueError, "proven infeasible"):
@@ -93,7 +113,7 @@ class DlnsTests(unittest.TestCase):
 
     def test_parameters_are_checked(self):
         for wrong in ({"iterations": -1}, {"time_price": 0}, {"end_threshold": 2.0},
-                      {"segment": 0}):
+                      {"segment": 0}, {"variant": -1}, {"repair_iterations": -1}):
             with self.assertRaises(ValueError):
                 dlns.Params(**wrong)
 
